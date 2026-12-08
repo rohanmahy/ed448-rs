@@ -62,4 +62,6 @@ To test the other backends from an Apple Silicon Mac:
 
 The tests include a performance characterization option which uses the criterion crate:
 
-`cargo bench` (compare with `cargo bench --features force-portable`)
+`cargo bench` (compare with `cargo bench --features force-portable`). To pass Criterion options after `--`, name the benches explicitly (`cargo bench --bench ed448 --bench x448_kem -- ...`), because the library's unit-test harness rejects those options.
+
+See [BENCHMARKS.md](BENCHMARKS.md) for results on aarch64, x86_64 and wasm32.
