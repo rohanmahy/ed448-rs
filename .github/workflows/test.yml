@@ -1,0 +1,75 @@
+# Tests on Linux x86_64 (GitHub's Intel and AMD runners both have BMI2).
+#
+# * `test` runs the suite three ways: runtime dispatch with
+#   ED448_REQUIRE_BMI2=1 (the BMI2 tests fail instead of skipping if the
+#   CPU lacks BMI2, and the dispatcher must pick the BMI2 asm), compile-time
+#   BMI2 (`-C target-feature=+bmi2`), and the portable backend
+#   (`force-portable`). The baseline asm is tested explicitly in every
+#   x86_64 run.
+# * `lint` runs clippy and rustfmt.
+#
+# aarch64 and wasm32 are not tested in CI yet.
+
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: CPU
+        run: |
+          sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1
+          for f in bmi2 adx; do
+            if grep -qw "$f" /proc/cpuinfo; then echo "$f: yes"; else echo "$f: no"; fi
+          done
+          rustc --version
+
+      - name: Test (runtime dispatch, BMI2 required)
+        env:
+          ED448_REQUIRE_BMI2: "1"
+        run: cargo test --locked
+
+      - name: Test (compile-time BMI2)
+        env:
+          ED448_REQUIRE_BMI2: "1"
+          RUSTFLAGS: -C target-feature=+bmi2
+        run: cargo test --locked
+
+      - name: Test (force-portable)
+        run: cargo test --locked --features force-portable
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Rustfmt
+        run: cargo fmt --check
