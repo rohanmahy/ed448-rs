@@ -65,3 +65,5 @@ The tests include a performance characterization option which uses the criterion
 `cargo bench` (compare with `cargo bench --features force-portable`). To pass Criterion options after `--`, name the benches explicitly (`cargo bench --bench ed448 --bench x448_kem -- ...`), because the library's unit-test harness rejects those options.
 
 See [BENCHMARKS.md](BENCHMARKS.md) for results on aarch64, x86_64 and wasm32.
+
+CI (`.github/workflows/bench-x86_64.yml`) benchmarks x86_64 on every push to `main` and on every pull request, and comments on the PR with a comparison against its base commit. To run that comparison locally, use `scripts/ci-bench.sh main <base-checkout>`, then `scripts/ci-bench.sh pr`, then `scripts/bench-compare.py main pr`.

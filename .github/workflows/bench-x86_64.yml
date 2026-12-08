@@ -1,0 +1,155 @@
+# x86_64 performance tracking.
+#
+# * Push to main: benchmark and upload the Criterion results as the artifact
+#   "bench-x86_64-main" (with CPU / rustc / commit metadata).
+# * Pull request: benchmark the PR (its merge commit) and compare it with the
+#   PR's base commit on main. The saved main results are reused when they were
+#   measured on the same base commit, CPU model and rustc version; otherwise the
+#   base commit is re-benchmarked in the same job, because results from
+#   different runner hardware are not comparable.
+#
+# The comparison is posted to the job summary and as a single PR comment
+# that is updated on every push. It is report-only: regressions do not fail
+# the job (shared runners are too noisy for a hard gate).
+#
+# aarch64 and wasm32 are not tracked yet.
+
+name: x86_64 benchmarks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-x86_64-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  BENCH_ARGS: --warm-up-time 2 --measurement-time 5 --noplot
+  ARTIFACT: bench-x86_64-main
+
+jobs:
+  main-baseline:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Benchmark
+        run: scripts/ci-bench.sh main
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: |
+            target/criterion/**/main/estimates.json
+            target/criterion/main-meta.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          {
+            echo "### x86_64 benchmarks (main)"
+            echo
+            echo '```json'
+            cat target/criterion/main-meta.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  pr-compare:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read         # find and download the main-branch artifact
+      pull-requests: write  # post the comparison comment
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # merge commit + its first parent (the base on main)
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Benchmark PR
+        run: scripts/ci-bench.sh pr
+
+      - name: Fetch saved main results for the base commit
+        id: fetch
+        run: |
+          base=$(git rev-parse HEAD^1)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow bench-x86_64.yml \
+                     --branch main --event push --status success --commit "$base" \
+                     --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          reuse=false
+          if [ -n "$run_id" ] &&
+             gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" \
+                 --dir target/criterion; then
+            # Only comparable if measured on the same CPU model and toolchain.
+            same=$(python3 -c '
+          import json
+          a = json.load(open("target/criterion/main-meta.json"))
+          b = json.load(open("target/criterion/pr-meta.json"))
+          print(str(a["cpu"] == b["cpu"] and a["rustc"] == b["rustc"]).lower())')
+            if [ "$same" = true ]; then
+              reuse=true
+              echo "Reusing main results from run $run_id"
+            else
+              echo "Saved main results were measured on a different CPU or rustc; re-benchmarking"
+            fi
+          else
+            echo "No saved main results for $base; re-benchmarking"
+          fi
+          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
+
+      - name: Benchmark base commit on this runner
+        if: steps.fetch.outputs.reuse != 'true'
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "${{ steps.fetch.outputs.base }}"
+          scripts/ci-bench.sh main "$RUNNER_TEMP/base"
+
+      - name: Compare
+        run: |
+          scripts/bench-compare.py main pr > comparison.md
+          if [ "${{ steps.fetch.outputs.reuse }}" = true ]; then
+            note="main results reused from the push run of the base commit (same CPU model and rustc)."
+          else
+            note="main results measured in this job, on the same runner as the PR."
+          fi
+          {
+            echo "<!-- ed448-rs-bench-x86_64 -->"
+            cat comparison.md
+            echo
+            echo "<sub>$note Threshold: 5% with non-overlapping 95% confidence intervals. Shared CI runners are noisy, so treat small changes with caution.</sub>"
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post or update PR comment
+        # Fails for PRs from forks (read-only token); the job summary still has the report.
+        continue-on-error: true
+        run: |
+          marker='<!-- ed448-rs-bench-x86_64 -->'
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+                 --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"$marker\"))) | .id" \
+               | tail -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md > /dev/null
+          else
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file comment.md
+          fi
