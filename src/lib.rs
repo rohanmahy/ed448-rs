@@ -13,7 +13,11 @@
 //! multiplication taking time independent of its operands.
 //!
 //! * **64-bit targets with a native 64x64 -> 128 multiply** (aarch64,
-//!   x86_64): operations on secret data are constant time.
+//!   x86_64): operations on secret data are constant time. On x86_64 the
+//!   field multiplication uses BMI2 (`mulx`) when the CPU has it (detected
+//!   once with `cpuid`, or fixed at compile time with
+//!   `-C target-feature=+bmi2`) and baseline instructions otherwise; the
+//!   choice depends only on the CPU, never on secret data.
 //! * **wasm32**: constant time in mainstream engines, which compile
 //!   `i64.mul` to a constant-time native multiply.
 //! * **Other 32-bit targets** (e.g. Arm Cortex-M, 32-bit x86, RISC-V 32):

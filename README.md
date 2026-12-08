@@ -54,7 +54,8 @@ Run the 1,000,000-iteration RFC 7748 test with `cargo test --release --test x448
 
 To test the other backends from an Apple Silicon Mac:
 
-* x86_64 (under Rosetta 2): `cargo test --target x86_64-apple-darwin`
+* x86_64 (under Rosetta 2): `cargo test --target x86_64-apple-darwin`. macOS Rosetta doesn't report BMI2 in `cpuid`, so this tests the baseline x86_64 asm; the BMI2 tests are skipped. (Rosetta does execute `mulx`/`bzhi`, so adding `RUSTFLAGS="-C target-feature=+bmi2"` runs everything except the two dispatch tests on the BMI2 asm.)
+* x86_64 BMI2: run the tests in a `linux/amd64` container under QEMU user-mode emulation, with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="qemu-x86_64 -cpu max"` and `ED448_REQUIRE_BMI2=1` (which makes the BMI2 tests fail rather than skip if the fast path is unavailable). Add `RUSTFLAGS="-C target-feature=+bmi2"` to test the compile-time selection. CI (`.github/workflows/test.yml`) runs both on real x86_64 hardware.
 * wasm32 SIMD128: `CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime RUSTFLAGS="-C target-feature=+simd128" cargo test --target wasm32-wasip1`
 * wasm32 SIMD128 codegen check: `scripts/check-wasm-simd.sh` fails if LLVM has turned the backend's 32x32->64-bit multiplies into slow, emulated `i64x2.mul` instructions.
 
