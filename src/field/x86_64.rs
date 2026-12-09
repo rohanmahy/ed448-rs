@@ -1,24 +1,53 @@
-//! x86_64 field backend: `mul` and `sqr` in inline assembly.
+//! x86_64 field backend: `mul` and `sqr` in inline assembly, in two
+//! versions selected by CPU feature:
 //!
-//! Same representation, algorithm and limb bounds as [`super::portable`]
-//! (8 x 56-bit limbs in `u64`, Hamburg "golden ratio" Karatsuba with
-//! phi = 2^224); in fact the asm computes exactly the same integers as the
-//! portable code, so outputs are limb-for-limb identical (the tests below
-//! check this). Only baseline x86_64 instructions are used (`mul`, `add`,
-//! `adc`, `sub`, `sbb`, `shrd`, `and`): no BMI2/ADX, so it runs on every
-//! x86_64 CPU (and under Rosetta 2).
+//! * [`bmi2`]: `mulx` and `bzhi` (Intel Haswell and later, AMD Excavator
+//!   and Zen and later);
+//! * [`baseline`]: only baseline x86_64 instructions (`mul`, `add`, `adc`,
+//!   `sub`, `sbb`, `shrd`, `and`), so it runs on every x86_64 CPU.
+//!
+//! Both have the same representation, algorithm and limb bounds as
+//! [`super::portable`] (8 x 56-bit limbs in `u64`, Hamburg "golden ratio"
+//! Karatsuba with phi = 2^224); in fact they compute exactly the same
+//! integers as the portable code, so outputs are limb-for-limb identical
+//! (the tests below check this for each version separately). ADX
+//! (`adcx`/`adox`) is not used; see [`bmi2`] for why.
+//!
+//! # Dispatch
+//!
+//! If the crate is compiled with the `bmi2` target feature (e.g.
+//! `-C target-cpu=native` on a recent CPU, or `-C target-feature=+bmi2`),
+//! the BMI2 code is used unconditionally (the dispatch is `if true`, and
+//! the baseline code is optimised away). Otherwise the CPU is queried once
+//! with `cpuid` (leaf 7, sub-leaf 0, EBX bit 8) and the answer cached in a
+//! static, so each `mul`/`sqr` costs one relaxed atomic load and a
+//! perfectly predicted branch before the asm. (`is_x86_feature_detected!`
+//! needs `std`.) BMI2 only uses general-purpose registers, so no OS support
+//! (XSAVE) check is needed. Rosetta 2 on macOS does not report BMI2 in
+//! `cpuid`, so it gets the baseline asm (Rosetta for Linux VMs does report
+//! it, and runs the BMI2 asm correctly).
+//!
+//! Both versions are inlined at every call site, so the hot code contains
+//! each multiplication twice, behind the branch. This costs code size
+//! (about 230 KB more in the benchmark binaries) but not speed: only the
+//! selected version's cache lines are executed. The alternatives were
+//! slower on the fallback path under Rosetta 2: by 4-9% when the BMI2
+//! version was called out of line (merging the inlined baseline's register
+//! results with the call's memory result made LLVM spill around every
+//! multiplication: 3x the stack accesses in `pow_p34`), and by up to 6%
+//! with both versions out of line. With both inlined, the fallback is
+//! within noise of the code before dispatch existed.
 //!
 //! # Why asm
 //!
 //! Each output column pair keeps two 128-bit accumulators (plus, in `mul`,
 //! one for the Karatsuba middle term) in registers, and every partial
-//! product is a `mul` with a memory operand followed by an `add`/`adc` (or
-//! `sub`/`sbb`) pair. All operands are addressed from two or three base
-//! pointers, so the whole routine fits in the 13 GPRs available to inline
-//! asm (rsp, rbx and rbp are excluded) with no spills, and the only shifts
-//! are one `shrd`/`shr` per accumulator per column. LLVM compiles the
-//! portable `u128` code with ~50 spill stores (`sqr`) or as a rolled loop
-//! (`mul`).
+//! product is a multiply with a memory operand followed by an add-with-carry
+//! pair. All operands are addressed from two or three base pointers, so the
+//! whole routine fits in the 13 GPRs available to inline asm (rsp, rbx and
+//! rbp are excluded) with no spills, and the only shifts are one
+//! `shrd`/`shr` per accumulator per column. LLVM compiles the portable
+//! `u128` code with ~50 spill stores (`sqr`) or as a rolled loop (`mul`).
 //!
 //! The linear precomputation (Karatsuba sums, doubled limbs) is also done in
 //! the asm, into an uninitialised stack scratch buffer, and the result limbs
@@ -37,13 +66,15 @@
 //! # Constant time
 //!
 //! The asm has no branches and only fixed memory addresses relative to the
-//! operand pointers; `mul`, `add`/`adc`, `shrd` have data-independent
-//! timing on x86_64.
+//! operand pointers; `mul`, `mulx`, `add`/`adc`, `shrd` and `bzhi` have
+//! data-independent timing on x86_64. The dispatch branch
+//! depends only on the CPU's features (`cpuid`), never on the operands or
+//! any other secret data, and both versions take data-independent time.
 
-use core::arch::asm;
-use core::mem::MaybeUninit;
+mod baseline;
+mod bmi2;
 
-use super::{Limbs, MASK56};
+use super::Limbs;
 
 pub(crate) use super::portable::{
     Repr, add, cmov, cswap, from_bytes, from_limbs56, is_zero_mask, mul_small, neg, sub, to_bytes,
@@ -63,666 +94,119 @@ fn check(a: &Limbs, bits: u32) {
 #[inline(always)]
 fn check(_a: &Limbs, _bits: u32) {}
 
-/// a * b. Inputs < 2^59, output reduced (limbs < 2^57).
+/// Whether this CPU supports BMI2, from `cpuid`. Not cached.
+#[cfg_attr(all(target_feature = "bmi2", not(test)), allow(dead_code))]
+fn cpu_has_bmi2() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    // Leaf 7 only exists if the maximum basic leaf (leaf 0, EAX) is >= 7.
+    if __cpuid(0).eax < 7 {
+        return false;
+    }
+    const BMI2: u32 = 1 << 8; // leaf 7, sub-leaf 0, EBX
+    let ebx = __cpuid_count(7, 0).ebx;
+    ebx & BMI2 != 0
+}
+
+/// Whether `mul`/`sqr` use the BMI2 code: decided at compile time.
+#[cfg(target_feature = "bmi2")]
+#[inline(always)]
+fn has_bmi2() -> bool {
+    true
+}
+
+/// Whether `mul`/`sqr` use the BMI2 code: detected at run time, once.
 ///
-/// Bounds: aa = a_lo + a_hi < 2^60, bb < 2^60, bbb = bb + b_hi < 2^61, so
-/// every partial product is < 2^121 and every column sum of four of them
-/// (plus the incoming carry) fits comfortably in a 128-bit accumulator.
-/// The middle-term accumulator is updated as `acc1 += a1; acc1 -= accum2`
-/// in wrapping 2^128 arithmetic; the true value is non-negative, so this
-/// is exact and identical to the portable code.
+/// The answer depends only on the CPU, never on secret data.
+#[cfg(not(target_feature = "bmi2"))]
+#[inline(always)]
+fn has_bmi2() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    const UNKNOWN: u8 = 0;
+    const NO: u8 = 1;
+    const YES: u8 = 2;
+    // Relaxed is enough: the value is a pure function of the CPU, so every
+    // thread that races to initialise it stores the same answer.
+    static BMI2: AtomicU8 = AtomicU8::new(UNKNOWN);
+
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let yes = cpu_has_bmi2();
+        BMI2.store(if yes { YES } else { NO }, Relaxed);
+        yes
+    }
+
+    match BMI2.load(Relaxed) {
+        YES => true,
+        NO => false,
+        _ => init(),
+    }
+}
+
+/// a * b. Inputs < 2^59, output reduced (limbs < 2^57).
 #[inline]
 pub(crate) fn mul(a: &Limbs, b: &Limbs) -> Limbs {
-    check(a, 59);
-    check(b, 59);
-    // Scratch: e[0..4] = aa, e[4..8] = bb, e[8..12] = bbb, e[12..20] = the
-    // result columns before the final carry fold. Written and read only by
-    // the asm, with 8-byte accesses (so store-to-load forwarding always
-    // applies), hence uninitialised.
-    let mut e = MaybeUninit::<[u64; 20]>::uninit();
-    let (c0, c1, c2, c3, c4, c5, c6, c7): (u64, u64, u64, u64, u64, u64, u64, u64);
-    // SAFETY: reads a[0..8] and b[0..8]; writes then reads e[0..20]; all in
-    // bounds, and nothing is read from e before the asm writes it. Clobbers
-    // only the declared registers and flags; no stack use.
-    unsafe {
-        asm!(
-            // e[0..4] = aa = a_lo + a_hi, e[4..8] = bb = b_lo + b_hi, e[8..12] = bbb = bb + b_hi
-            "mov rax, qword ptr [{pa}]",
-            "add rax, qword ptr [{pa} + 32]",
-            "mov qword ptr [{pe}], rax",
-            "mov rax, qword ptr [{pb}]",
-            "mov rdx, qword ptr [{pb} + 32]",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 32], rax",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 64], rax",
-            "mov rax, qword ptr [{pa} + 8]",
-            "add rax, qword ptr [{pa} + 40]",
-            "mov qword ptr [{pe} + 8], rax",
-            "mov rax, qword ptr [{pb} + 8]",
-            "mov rdx, qword ptr [{pb} + 40]",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 40], rax",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 72], rax",
-            "mov rax, qword ptr [{pa} + 16]",
-            "add rax, qword ptr [{pa} + 48]",
-            "mov qword ptr [{pe} + 16], rax",
-            "mov rax, qword ptr [{pb} + 16]",
-            "mov rdx, qword ptr [{pb} + 48]",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 48], rax",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 80], rax",
-            "mov rax, qword ptr [{pa} + 24]",
-            "add rax, qword ptr [{pa} + 56]",
-            "mov qword ptr [{pe} + 24], rax",
-            "mov rax, qword ptr [{pb} + 24]",
-            "mov rdx, qword ptr [{pb} + 56]",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 56], rax",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 88], rax",
-            // Column 0: t = accum2; x1 += a1 - t; x0 += a0 + t
-            "mov rax, qword ptr [{pa}]",
-            "mul qword ptr [{pb}]",
-            "mov {tl}, rax",
-            "mov {th}, rdx",
-            "mov rax, qword ptr [{pa} + 8]",
-            "mul qword ptr [{pb} + 56]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pa} + 16]",
-            "mul qword ptr [{pb} + 48]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pa} + 24]",
-            "mul qword ptr [{pb} + 40]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pe}]",
-            "mul qword ptr [{pe} + 32]",
-            "mov {x1l}, rax",
-            "mov {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 8]",
-            "mul qword ptr [{pe} + 88]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 16]",
-            "mul qword ptr [{pe} + 80]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 24]",
-            "mul qword ptr [{pe} + 72]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pa} + 32]",
-            "mul qword ptr [{pb} + 32]",
-            "mov {x0l}, rax",
-            "mov {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 40]",
-            "mul qword ptr [{pe} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 48]",
-            "mul qword ptr [{pe} + 48]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 56]",
-            "mul qword ptr [{pe} + 40]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, {tl}",
-            "sbb {x1h}, {th}",
-            "add {x0l}, {tl}",
-            "adc {x0h}, {th}",
-            // c[0] = x0 mod 2^56, c[4] = x1 mod 2^56; x0 >>= 56, x1 >>= 56
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 96], rax",
-            "shrd {x0l}, {x0h}, 56",
-            "shr {x0h}, 56",
-            "mov rax, {x1l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 128], rax",
-            "shrd {x1l}, {x1h}, 56",
-            "shr {x1h}, 56",
-            // Column 1: t = accum2; x1 += a1 - t; x0 += a0 + t
-            "mov rax, qword ptr [{pa}]",
-            "mul qword ptr [{pb} + 8]",
-            "mov {tl}, rax",
-            "mov {th}, rdx",
-            "mov rax, qword ptr [{pa} + 8]",
-            "mul qword ptr [{pb}]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pa} + 16]",
-            "mul qword ptr [{pb} + 56]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pa} + 24]",
-            "mul qword ptr [{pb} + 48]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pe}]",
-            "mul qword ptr [{pe} + 40]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 8]",
-            "mul qword ptr [{pe} + 32]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 16]",
-            "mul qword ptr [{pe} + 88]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 24]",
-            "mul qword ptr [{pe} + 80]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pa} + 32]",
-            "mul qword ptr [{pb} + 40]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 40]",
-            "mul qword ptr [{pb} + 32]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 48]",
-            "mul qword ptr [{pe} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 56]",
-            "mul qword ptr [{pe} + 48]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, {tl}",
-            "sbb {x1h}, {th}",
-            "add {x0l}, {tl}",
-            "adc {x0h}, {th}",
-            // c[1] = x0 mod 2^56, c[5] = x1 mod 2^56; x0 >>= 56, x1 >>= 56
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 104], rax",
-            "shrd {x0l}, {x0h}, 56",
-            "shr {x0h}, 56",
-            "mov rax, {x1l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 136], rax",
-            "shrd {x1l}, {x1h}, 56",
-            "shr {x1h}, 56",
-            // Column 2: t = accum2; x1 += a1 - t; x0 += a0 + t
-            "mov rax, qword ptr [{pa}]",
-            "mul qword ptr [{pb} + 16]",
-            "mov {tl}, rax",
-            "mov {th}, rdx",
-            "mov rax, qword ptr [{pa} + 8]",
-            "mul qword ptr [{pb} + 8]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pa} + 16]",
-            "mul qword ptr [{pb}]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pa} + 24]",
-            "mul qword ptr [{pb} + 56]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pe}]",
-            "mul qword ptr [{pe} + 48]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 8]",
-            "mul qword ptr [{pe} + 40]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 16]",
-            "mul qword ptr [{pe} + 32]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 24]",
-            "mul qword ptr [{pe} + 88]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pa} + 32]",
-            "mul qword ptr [{pb} + 48]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 40]",
-            "mul qword ptr [{pb} + 40]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 48]",
-            "mul qword ptr [{pb} + 32]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 56]",
-            "mul qword ptr [{pe} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, {tl}",
-            "sbb {x1h}, {th}",
-            "add {x0l}, {tl}",
-            "adc {x0h}, {th}",
-            // c[2] = x0 mod 2^56, c[6] = x1 mod 2^56; x0 >>= 56, x1 >>= 56
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 112], rax",
-            "shrd {x0l}, {x0h}, 56",
-            "shr {x0h}, 56",
-            "mov rax, {x1l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 144], rax",
-            "shrd {x1l}, {x1h}, 56",
-            "shr {x1h}, 56",
-            // Column 3: t = accum2; x1 += a1 - t; x0 += a0 + t
-            "mov rax, qword ptr [{pa}]",
-            "mul qword ptr [{pb} + 24]",
-            "mov {tl}, rax",
-            "mov {th}, rdx",
-            "mov rax, qword ptr [{pa} + 8]",
-            "mul qword ptr [{pb} + 16]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pa} + 16]",
-            "mul qword ptr [{pb} + 8]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pa} + 24]",
-            "mul qword ptr [{pb}]",
-            "add {tl}, rax",
-            "adc {th}, rdx",
-            "mov rax, qword ptr [{pe}]",
-            "mul qword ptr [{pe} + 56]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 8]",
-            "mul qword ptr [{pe} + 48]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 16]",
-            "mul qword ptr [{pe} + 40]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 24]",
-            "mul qword ptr [{pe} + 32]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pa} + 32]",
-            "mul qword ptr [{pb} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 40]",
-            "mul qword ptr [{pb} + 48]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 48]",
-            "mul qword ptr [{pb} + 40]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 56]",
-            "mul qword ptr [{pb} + 32]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, {tl}",
-            "sbb {x1h}, {th}",
-            "add {x0l}, {tl}",
-            "adc {x0h}, {th}",
-            // c[3] = x0 mod 2^56, c[7] = x1 mod 2^56; x0 >>= 56, x1 >>= 56
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 120], rax",
-            "shrd {x0l}, {x0h}, 56",
-            "shr {x0h}, 56",
-            "mov rax, {x1l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 152], rax",
-            "shrd {x1l}, {x1h}, 56",
-            "shr {x1h}, 56",
-            // Fold the final carries (2^448 = 2^224 + 1); c[0..8] -> registers
-            "add {x0l}, {x1l}",
-            "adc {x0h}, {x1h}",
-            "add {x0l}, qword ptr [{pe} + 128]",
-            "adc {x0h}, 0",
-            "add {x1l}, qword ptr [{pe} + 96]",
-            "adc {x1h}, 0",
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov rdx, {x1l}",
-            "and rdx, {mask}",
-            "shrd {x0l}, {x0h}, 56",
-            "add {x0l}, qword ptr [{pe} + 136]",
-            "shrd {x1l}, {x1h}, 56",
-            "add {x1l}, qword ptr [{pe} + 104]",
-            "mov {x0h}, qword ptr [{pe} + 112]",
-            "mov {x1h}, qword ptr [{pe} + 120]",
-            "mov {tl}, qword ptr [{pe} + 144]",
-            "mov {th}, qword ptr [{pe} + 152]",
-            pa = in(reg) a.as_ptr(),
-            pb = in(reg) b.as_ptr(),
-            pe = in(reg) e.as_mut_ptr(),
-            mask = in(reg) MASK56,
-            x0l = out(reg) c5,
-            x0h = out(reg) c2,
-            x1l = out(reg) c1,
-            x1h = out(reg) c3,
-            tl = out(reg) c6,
-            th = out(reg) c7,
-            out("rax") c4,
-            out("rdx") c0,
-            options(nostack),
-        );
+    // The branch depends only on the CPU (see `has_bmi2`), not on data;
+    // with compile-time BMI2 it is `if true`.
+    if has_bmi2() {
+        // SAFETY: the CPU supports BMI2 (checked with cpuid, or guaranteed
+        // by the compile-time target feature).
+        unsafe { bmi2::mul(a, b) }
+    } else {
+        baseline::mul(a, b)
     }
-    [c0, c1, c2, c3, c4, c5, c6, c7]
 }
 
 /// a^2. Input < 2^59, output reduced.
-///
-/// Same column formulas as `portable::sqr` (with lo = a[0..4], hi = a[4..8],
-/// s = lo + hi < 2^60 and doubled copies < 2^61, products < 2^121):
-///   c[i]   = low_i(lo,lo) + low_i(hi,hi) + 2 up_i(lo,hi) + up_i(hi,hi)
-///   c[i+4] = low_i(s,s) - low_i(lo,lo) + up_i(s,s) + up_i(hi,hi)
-/// Each product of the shared terms low_i(lo,lo) and up_i(hi,hi) is added
-/// to / subtracted from both accumulators directly. This is modular 2^128
-/// arithmetic: intermediate values may wrap, but the true column values are
-/// non-negative and < 2^128, so the result is exact.
 #[inline]
 pub(crate) fn sqr(a: &Limbs) -> Limbs {
-    check(a, 59);
-    // Scratch: e[0..4] = s, e[4..8] = 2 lo, e[8..12] = 2 hi, e[12..16] = 2 s,
-    // e[16..24] = the result columns before the final carry fold. Written
-    // and read only by the asm (8-byte accesses), hence uninitialised.
-    let mut e = MaybeUninit::<[u64; 24]>::uninit();
-    let (c0, c1, c2, c3, c4, c5, c6, c7): (u64, u64, u64, u64, u64, u64, u64, u64);
-    // SAFETY: reads a[0..8]; writes then reads e[0..24]; all in bounds, and
-    // nothing is read from e before the asm writes it. Clobbers only the
-    // declared registers and flags; no stack use.
-    unsafe {
-        asm!(
-            // e[0..4] = s = lo + hi, e[4..8] = 2 lo, e[8..12] = 2 hi, e[12..16] = 2 s
-            "mov rax, qword ptr [{pa}]",
-            "mov rdx, qword ptr [{pa} + 32]",
-            "lea {tl}, [rax + rax]",
-            "mov qword ptr [{pe} + 32], {tl}",
-            "lea {tl}, [rdx + rdx]",
-            "mov qword ptr [{pe} + 64], {tl}",
-            "add rax, rdx",
-            "mov qword ptr [{pe}], rax",
-            "add rax, rax",
-            "mov qword ptr [{pe} + 96], rax",
-            "mov rax, qword ptr [{pa} + 8]",
-            "mov rdx, qword ptr [{pa} + 40]",
-            "lea {tl}, [rax + rax]",
-            "mov qword ptr [{pe} + 40], {tl}",
-            "lea {tl}, [rdx + rdx]",
-            "mov qword ptr [{pe} + 72], {tl}",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 8], rax",
-            "add rax, rax",
-            "mov qword ptr [{pe} + 104], rax",
-            "mov rax, qword ptr [{pa} + 16]",
-            "mov rdx, qword ptr [{pa} + 48]",
-            "lea {tl}, [rax + rax]",
-            "mov qword ptr [{pe} + 48], {tl}",
-            "lea {tl}, [rdx + rdx]",
-            "mov qword ptr [{pe} + 80], {tl}",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 16], rax",
-            "add rax, rax",
-            "mov qword ptr [{pe} + 112], rax",
-            "mov rax, qword ptr [{pa} + 24]",
-            "mov rdx, qword ptr [{pa} + 56]",
-            "lea {tl}, [rax + rax]",
-            "mov qword ptr [{pe} + 56], {tl}",
-            "lea {tl}, [rdx + rdx]",
-            "mov qword ptr [{pe} + 88], {tl}",
-            "add rax, rdx",
-            "mov qword ptr [{pe} + 24], rax",
-            "add rax, rax",
-            "mov qword ptr [{pe} + 120], rax",
-            // Column 0: x0 += low(hi) + 2 up(lo, hi) + low(lo) + up(hi)
-            //           x1 += low(s) + up(s) - low(lo) + up(hi)
-            "mov rax, qword ptr [{pa} + 32]",
-            "mul qword ptr [{pa} + 32]",
-            "mov {x0l}, rax",
-            "mov {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 40]",
-            "mul qword ptr [{pa} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 48]",
-            "mul qword ptr [{pa} + 48]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 56]",
-            "mul qword ptr [{pa} + 40]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe}]",
-            "mul qword ptr [{pe}]",
-            "mov {x1l}, rax",
-            "mov {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 104]",
-            "mul qword ptr [{pe} + 24]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 16]",
-            "mul qword ptr [{pe} + 16]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pa}]",
-            "mul qword ptr [{pa}]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, rax",
-            "sbb {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 72]",
-            "mul qword ptr [{pa} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pa} + 48]",
-            "mul qword ptr [{pa} + 48]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            // c[0] = x0 mod 2^56, c[4] = x1 mod 2^56; x0 >>= 56, x1 >>= 56
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 128], rax",
-            "shrd {x0l}, {x0h}, 56",
-            "shr {x0h}, 56",
-            "mov rax, {x1l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 160], rax",
-            "shrd {x1l}, {x1h}, 56",
-            "shr {x1h}, 56",
-            // Column 1: x0 += low(hi) + 2 up(lo, hi) + low(lo) + up(hi)
-            //           x1 += low(s) + up(s) - low(lo) + up(hi)
-            "mov rax, qword ptr [{pe} + 64]",
-            "mul qword ptr [{pa} + 40]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 48]",
-            "mul qword ptr [{pa} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 56]",
-            "mul qword ptr [{pa} + 48]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 96]",
-            "mul qword ptr [{pe} + 8]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 112]",
-            "mul qword ptr [{pe} + 24]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 32]",
-            "mul qword ptr [{pa} + 8]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, rax",
-            "sbb {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 80]",
-            "mul qword ptr [{pa} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            // c[1] = x0 mod 2^56, c[5] = x1 mod 2^56; x0 >>= 56, x1 >>= 56
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 136], rax",
-            "shrd {x0l}, {x0h}, 56",
-            "shr {x0h}, 56",
-            "mov rax, {x1l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 168], rax",
-            "shrd {x1l}, {x1h}, 56",
-            "shr {x1h}, 56",
-            // Column 2: x0 += low(hi) + 2 up(lo, hi) + low(lo) + up(hi)
-            //           x1 += low(s) + up(s) - low(lo) + up(hi)
-            "mov rax, qword ptr [{pe} + 64]",
-            "mul qword ptr [{pa} + 48]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pa} + 40]",
-            "mul qword ptr [{pa} + 40]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 56]",
-            "mul qword ptr [{pa} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 96]",
-            "mul qword ptr [{pe} + 16]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 8]",
-            "mul qword ptr [{pe} + 8]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 24]",
-            "mul qword ptr [{pe} + 24]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 32]",
-            "mul qword ptr [{pa} + 16]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, rax",
-            "sbb {x1h}, rdx",
-            "mov rax, qword ptr [{pa} + 8]",
-            "mul qword ptr [{pa} + 8]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, rax",
-            "sbb {x1h}, rdx",
-            "mov rax, qword ptr [{pa} + 56]",
-            "mul qword ptr [{pa} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            // c[2] = x0 mod 2^56, c[6] = x1 mod 2^56; x0 >>= 56, x1 >>= 56
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 144], rax",
-            "shrd {x0l}, {x0h}, 56",
-            "shr {x0h}, 56",
-            "mov rax, {x1l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 176], rax",
-            "shrd {x1l}, {x1h}, 56",
-            "shr {x1h}, 56",
-            // Column 3: x0 += low(hi) + 2 up(lo, hi) + low(lo) + up(hi)
-            //           x1 += low(s) + up(s) - low(lo) + up(hi)
-            "mov rax, qword ptr [{pe} + 64]",
-            "mul qword ptr [{pa} + 56]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 72]",
-            "mul qword ptr [{pa} + 48]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "mov rax, qword ptr [{pe} + 96]",
-            "mul qword ptr [{pe} + 24]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 104]",
-            "mul qword ptr [{pe} + 16]",
-            "add {x1l}, rax",
-            "adc {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 32]",
-            "mul qword ptr [{pa} + 24]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, rax",
-            "sbb {x1h}, rdx",
-            "mov rax, qword ptr [{pe} + 40]",
-            "mul qword ptr [{pa} + 16]",
-            "add {x0l}, rax",
-            "adc {x0h}, rdx",
-            "sub {x1l}, rax",
-            "sbb {x1h}, rdx",
-            // c[3] = x0 mod 2^56, c[7] = x1 mod 2^56; x0 >>= 56, x1 >>= 56
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 152], rax",
-            "shrd {x0l}, {x0h}, 56",
-            "shr {x0h}, 56",
-            "mov rax, {x1l}",
-            "and rax, {mask}",
-            "mov qword ptr [{pe} + 184], rax",
-            "shrd {x1l}, {x1h}, 56",
-            "shr {x1h}, 56",
-            // Fold the final carries (2^448 = 2^224 + 1); c[0..8] -> registers
-            "add {x0l}, {x1l}",
-            "adc {x0h}, {x1h}",
-            "add {x0l}, qword ptr [{pe} + 160]",
-            "adc {x0h}, 0",
-            "add {x1l}, qword ptr [{pe} + 128]",
-            "adc {x1h}, 0",
-            "mov rax, {x0l}",
-            "and rax, {mask}",
-            "mov rdx, {x1l}",
-            "and rdx, {mask}",
-            "shrd {x0l}, {x0h}, 56",
-            "add {x0l}, qword ptr [{pe} + 168]",
-            "shrd {x1l}, {x1h}, 56",
-            "add {x1l}, qword ptr [{pe} + 136]",
-            "mov {x0h}, qword ptr [{pe} + 144]",
-            "mov {x1h}, qword ptr [{pe} + 152]",
-            "mov {tl}, qword ptr [{pe} + 176]",
-            "mov {th}, qword ptr [{pe} + 184]",
-            pa = in(reg) a.as_ptr(),
-            pe = in(reg) e.as_mut_ptr(),
-            mask = in(reg) MASK56,
-            x0l = out(reg) c5,
-            x0h = out(reg) c2,
-            x1l = out(reg) c1,
-            x1h = out(reg) c3,
-            tl = out(reg) c6,
-            th = out(reg) c7,
-            out("rax") c4,
-            out("rdx") c0,
-            options(nostack),
-        );
+    // See `mul`.
+    if has_bmi2() {
+        // SAFETY: as in `mul`.
+        unsafe { bmi2::sqr(a) }
+    } else {
+        baseline::sqr(a)
     }
-    [c0, c1, c2, c3, c4, c5, c6, c7]
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::portable;
+    //! Each implementation (the dispatched `mul`/`sqr`, the baseline asm and
+    //! the BMI2 asm) is compared with `portable` at the contract bounds.
+    //! The BMI2 tests are skipped (with a message) on CPUs without BMI2,
+    //! unless `ED448_REQUIRE_BMI2=1`, which makes them fail instead, so that
+    //! CI can prove that the fast path really ran.
+
+    use super::super::{MASK56, portable};
     use super::*;
     use crate::testutil::Rng;
 
     const B59: u64 = (1 << 59) - 1;
+    const REQUIRE_VAR: &str = "ED448_REQUIRE_BMI2";
+
+    type MulFn = fn(&Limbs, &Limbs) -> Limbs;
+    type SqrFn = fn(&Limbs) -> Limbs;
+
+    fn require_bmi2() -> bool {
+        std::env::var(REQUIRE_VAR).is_ok_and(|v| v == "1")
+    }
+
+    /// The BMI2 functions, or `None` (after printing a skip message) if the
+    /// CPU lacks BMI2. Panics in that case if `REQUIRE_VAR` is set.
+    fn bmi2_fns(test: &str) -> Option<(MulFn, SqrFn)> {
+        if !cpu_has_bmi2() {
+            assert!(!require_bmi2(), "{REQUIRE_VAR}=1 but this CPU lacks BMI2");
+            std::println!("{test}: skipped, CPU lacks BMI2");
+            return None;
+        }
+        // SAFETY (both closures): the CPU supports BMI2 (checked just
+        // above).
+        Some((
+            |a, b| unsafe { bmi2::mul(a, b) },
+            |a| unsafe { bmi2::sqr(a) },
+        ))
+    }
 
     fn rand_limbs(rng: &mut Rng, bits: u32) -> Limbs {
         core::array::from_fn(|_| rng.next_u64() >> (64 - bits))
@@ -771,8 +255,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mul_matches_portable_at_bounds() {
+    fn check_mul_at_bounds(mul: MulFn) {
         let mut rng = Rng::new(8664);
         let cs = cases(&mut rng);
         // All structured pairs among the first cases, then random pairs.
@@ -793,8 +276,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sqr_matches_portable_at_bounds() {
+    fn check_sqr_at_bounds(mul: MulFn, sqr: SqrFn) {
         let mut rng = Rng::new(58664);
         for x in cases(&mut rng) {
             let c = sqr(&x);
@@ -804,8 +286,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn all_max_inputs() {
+    fn check_all_max_inputs(mul: MulFn, sqr: SqrFn) {
         let m = [B59; 8];
         let c = mul(&m, &m);
         assert_reduced(&c);
@@ -815,8 +296,7 @@ mod tests {
         assert_eq!(c, portable::sqr(&m));
     }
 
-    #[test]
-    fn chained_reduced_outputs() {
+    fn check_chained_reduced_outputs(mul: MulFn, sqr: SqrFn) {
         // Outputs (< 2^57) and sums of them (< 2^59) fed back in.
         let mut rng = Rng::new(0xc4a1);
         let mut x = [(1 << 57) - 1; 8];
@@ -835,5 +315,137 @@ mod tests {
             assert_eq!(t, pt);
             (x, y, px, py) = (t, s, pt, ps);
         }
+    }
+
+    // The dispatched functions (what `Fe` uses).
+
+    #[test]
+    fn mul_matches_portable_at_bounds() {
+        check_mul_at_bounds(mul);
+    }
+
+    #[test]
+    fn sqr_matches_portable_at_bounds() {
+        check_sqr_at_bounds(mul, sqr);
+    }
+
+    #[test]
+    fn all_max_inputs() {
+        check_all_max_inputs(mul, sqr);
+    }
+
+    #[test]
+    fn chained_reduced_outputs() {
+        check_chained_reduced_outputs(mul, sqr);
+    }
+
+    // The baseline asm, explicitly (runs on every x86_64 CPU).
+
+    #[test]
+    fn baseline_mul_matches_portable_at_bounds() {
+        check_mul_at_bounds(baseline::mul);
+    }
+
+    #[test]
+    fn baseline_sqr_matches_portable_at_bounds() {
+        check_sqr_at_bounds(baseline::mul, baseline::sqr);
+    }
+
+    #[test]
+    fn baseline_all_max_inputs() {
+        check_all_max_inputs(baseline::mul, baseline::sqr);
+    }
+
+    #[test]
+    fn baseline_chained_reduced_outputs() {
+        check_chained_reduced_outputs(baseline::mul, baseline::sqr);
+    }
+
+    // The BMI2 asm, explicitly.
+
+    #[test]
+    fn bmi2_mul_matches_portable_at_bounds() {
+        if let Some((mul, _)) = bmi2_fns("bmi2_mul_matches_portable_at_bounds") {
+            check_mul_at_bounds(mul);
+        }
+    }
+
+    #[test]
+    fn bmi2_sqr_matches_portable_at_bounds() {
+        if let Some((mul, sqr)) = bmi2_fns("bmi2_sqr_matches_portable_at_bounds") {
+            check_sqr_at_bounds(mul, sqr);
+        }
+    }
+
+    #[test]
+    fn bmi2_all_max_inputs() {
+        if let Some((mul, sqr)) = bmi2_fns("bmi2_all_max_inputs") {
+            check_all_max_inputs(mul, sqr);
+        }
+    }
+
+    #[test]
+    fn bmi2_chained_reduced_outputs() {
+        if let Some((mul, sqr)) = bmi2_fns("bmi2_chained_reduced_outputs") {
+            check_chained_reduced_outputs(mul, sqr);
+        }
+    }
+
+    #[test]
+    fn bmi2_matches_baseline() {
+        // Random pairs over the full input range, one implementation against
+        // the other (both are also checked against portable above).
+        let Some((mul, sqr)) = bmi2_fns("bmi2_matches_baseline") else {
+            return;
+        };
+        let mut rng = Rng::new(0xb312);
+        for _ in 0..20000 {
+            let x = rand_limbs(&mut rng, 59);
+            let y = rand_limbs(&mut rng, 59);
+            assert_eq!(mul(&x, &y), baseline::mul(&x, &y));
+            assert_eq!(sqr(&x), baseline::sqr(&x));
+        }
+    }
+
+    // Dispatch.
+
+    #[test]
+    fn dispatch_follows_cpuid() {
+        // Twice: the first call may initialise the cache, the second reads it.
+        assert_eq!(has_bmi2(), cpu_has_bmi2());
+        assert_eq!(has_bmi2(), cpu_has_bmi2());
+    }
+
+    #[test]
+    fn dispatch_uses_bmi2_when_required() {
+        if require_bmi2() {
+            assert!(
+                has_bmi2(),
+                "{REQUIRE_VAR}=1 but the dispatcher selected the baseline asm"
+            );
+        } else {
+            std::println!("dispatch_uses_bmi2_when_required: skipped, {REQUIRE_VAR} not set");
+        }
+    }
+
+    /// Rosetta 2 on macOS does not report BMI2 in `cpuid` (leaf 7 EBX is 0
+    /// as of macOS 26), so the dispatcher must pick the baseline asm there. This
+    /// also exercises the fallback branch of the dispatcher locally. If a
+    /// future Rosetta reports BMI2, this test needs updating (the BMI2 path
+    /// itself does run correctly under Rosetta: it executes `mulx` and
+    /// `bzhi`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dispatch_falls_back_under_rosetta() {
+        let translated = std::process::Command::new("sysctl")
+            .args(["-n", "sysctl.proc_translated"])
+            .output()
+            .is_ok_and(|o| o.stdout.starts_with(b"1"));
+        if !translated {
+            std::println!("dispatch_falls_back_under_rosetta: skipped, not under Rosetta 2");
+            return;
+        }
+        assert!(!cpu_has_bmi2());
+        assert!(!has_bmi2());
     }
 }

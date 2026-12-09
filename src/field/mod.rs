@@ -42,6 +42,19 @@
 //! indices or early exits). Debug builds of the portable backend assert the
 //! input bounds.
 //!
+//! # Backends
+//!
+//! * aarch64: inline-asm `mul`/`sqr` (`aarch64.rs`).
+//! * x86_64: inline-asm `mul`/`sqr` (`x86_64.rs`) in two versions: one using
+//!   BMI2 (`mulx`, `bzhi`) and a baseline fallback for CPUs without it. The
+//!   BMI2 version is selected at compile time when built with
+//!   `-C target-feature=+bmi2` (or a `target-cpu` that has it), and
+//!   otherwise at run time with `cpuid`, cached after the first call. The
+//!   choice depends only on the CPU, and both versions produce identical
+//!   outputs.
+//! * wasm32 with `simd128`: SIMD field arithmetic (`wasm32.rs`).
+//! * everything else, or with the `force-portable` feature: `portable.rs`.
+//!
 //! # Generic code
 //!
 //! Inversion (`x^(p-2)`) and inverse square root (`x^((p-3)/4)`) use fixed
